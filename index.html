@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux-in-Browser · 内联网络节点</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; background: #111; color: #ddd; margin: 0; padding: 14px; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p { font-size: 13px; color: #9ab; margin: 4px 0; }
+  a { color: #7ec; }
+  .card { background: #1a1f26; border: 1px solid #2a3542; border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
+  .stat { display: inline-block; margin-right: 14px; font-size: 13px; }
+  .stat b { color: #7ec; font-variant-numeric: tabular-nums; }
+  #state { font-weight: bold; }
+  .ok { color: #4e9; } .bad { color: #e66; }
+  #log { font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: #000; color: #8f8; border: 1px solid #233; border-radius: 6px; padding: 8px; height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin-top: 8px; }
+  button { font: inherit; font-size: 13px; padding: 6px 14px; border-radius: 6px; border: 1px solid #356; background: #1c3a2a; color: #cfe; cursor: pointer; }
+  code { background: #223; border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>内联网络节点（BroadcastChannel）</h1>
+<p>这个标签页是 <a href="https://djsjsdjdk982-cell.github.io/linux-in-browser/" target="_blank">linux-in-browser</a> 的「浏览器内联网络」对端：纯 JS 实现 DHCP / ARP / ICMP(ping) / DNS。请保持本页打开。</p>
+<p>用法：在另一个标签页启动 linux-in-browser，「网络中继」留空（内联模式）。guest 会自动 DHCP 拿到 <code>192.168.77.2</code>，然后 <code>ping 192.168.77.1</code> 即可通。</p>
+
+<div class="card">
+  <span class="stat">状态 <span id="state" class="bad">未监听</span></span>
+  <span class="stat">收包 <b id="rx">0</b></span>
+  <span class="stat">发包 <b id="tx">0</b></span>
+  <span class="stat">DHCP <b id="dhcp">0</b></span>
+  <span class="stat">ping 应答 <b id="ping">0</b></span>
+  <span class="stat">ARP <b id="arp">0</b></span>
+  <span class="stat">DNS <b id="dns">0</b></span>
+</div>
+<button onclick="clearLog()">清空日志</button>
+<div id="log"></div>
+
+<script>
+(function () {
+  "use strict";
+  var CHANNEL = "v86-inbrowser-0";
+  var HUB_IP   = [192, 168, 77, 1];
+  var CLIENT_IP= [192, 168, 77, 2];
+  var HUB_MAC = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+  var BC = [255, 255, 255, 255, 255, 255];
+
+  var logEl = document.getElementById("log");
+  var st = {
+    rx: 0, tx: 0, dhcp: 0, ping: 0, arp: 0, dns: 0
+  };
+  function bump(id) { st[id]++; var el = document.getElementById(id); if (el) el.textContent = st[id]; }
+  function log(msg, cls) {
+    var d = document.createElement("div");
+    if (cls) d.className = cls;
+    d.textContent = "[" + new Date().toTimeString().slice(0, 8) + "] " + msg;
+    logEl.prepend(d);
+    while (logEl.childNodes.length > 80) logEl.removeChild(logEl.lastChild);
+  }
+  window.clearLog = function () { logEl.innerHTML = ""; };
+
+  // ---------- 工具 ----------
+  function ip4(a) { return (a[0] << 24 | a[1] << 16 | a[2] << 8 | a[3]) >>> 0; }
+  function ipStr(a) { return a.join("."); }
+  function macStr(a) { return a.map(function (x) { return x.toString(16).padStart(2, "0"); }).join(":"); }
+  function u8(n) { return new Uint8Array(n); }
+  function cat() {
+    var len = 0, i, a;
+    for (i = 0; i < arguments.length; i++) len += arguments[i].length;
+    var out = new Uint8Array(len), o = 0;
+    for (i = 0; i < arguments.length; i++) { out.set(arguments[i], o); o += arguments[i].length; }
+    return out;
+  }
+  function checksum16(buf, off, len) {
+    var s = 0, i;
+    for (i = 0; i < len; i += 2) {
+      s += (buf[off + i] << 8) | (i + 1 < len ? buf[off + i + 1] : 0);
+    }
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    return (~s) & 0xffff;
+  }
+
+  // ---------- 以太网帧 ----------
+  // frame: [dst6][src6][type2][payload]
+  function ethFrame(dst, src, type, payload) {
+    var h = u8(14);
+    h.set(dst, 0); h.set(src, 6);
+    h[12] = type >> 8; h[13] = type & 0xff;
+    return cat(h, payload);
+  }
+
+  function ipHeader(proto, src, dst, payloadLen) {
+    var h = u8(20);
+    h[0] = 0x45; h[1] = 0;
+    var total = 20 + payloadLen;
+    h[2] = total >> 8; h[3] = total & 0xff;
+    h[4] = 0; h[5] = 0;          // id
+    h[6] = 0; h[7] = 0;          // flags/frag
+    h[8] = 64;                    // ttl
+    h[9] = proto;
+    h[10] = h[11] = 0;            // checksum
+    h.set(src, 12); h.set(dst, 16);
+    var c = checksum16(h, 0, 20);
+    h[10] = c >> 8; h[11] = c & 0xff;
+    return h;
+  }
+
+  function udpHeader(sport, dport, payloadLen) {
+    var h = u8(8);
+    h[0] = sport >> 8; h[1] = sport & 0xff;
+    h[2] = dport >> 8; h[3] = dport & 0xff;
+    var l = 8 + payloadLen;
+    h[4] = l >> 8; h[5] = l & 0xff;
+    h[6] = h[7] = 0; // checksum 0（IPv4 合法）
+    return h;
+  }
+
+  // ---------- ARP ----------
+  function handleARP(p) {
+    // p: htype(2) ptype(2) hlen(1) plen(1) op(2) sha(6) spa(4) tha(6) tpa(4)
+    var op = (p[6] << 8) | p[7];
+    if (op !== 1) return null; // 只回应请求
+    var tpa = [p[24], p[25], p[26], p[27]];
+    var spa = [p[14], p[15], p[16], p[17]];
+    var sha = p.slice(8, 14);
+    if (tpa[0] !== HUB_IP[0] || tpa[1] !== HUB_IP[1] || tpa[2] !== HUB_IP[2] || tpa[3] !== HUB_IP[3]) return null;
+    bump("arp");
+    log("ARP 请求 " + ipStr(spa) + " (" + macStr(sha) + ") 问 " + ipStr(tpa) + " → 回应");
+    var r = u8(28);
+    r[0] = 0; r[1] = 1; r[2] = 0x08; r[3] = 0x00; // ether
+    r[4] = 6; r[5] = 4;
+    r[6] = 0; r[7] = 2; // reply
+    r.set(HUB_MAC, 8); r.set(HUB_IP, 14);
+    r.set(sha, 18); r.set(spa, 24);
+    return ethFrame(sha, HUB_MAC, 0x0806, r);
+  }
+
+  // ---------- DHCP ----------
+  function dhcpOption(t, data) {
+    var h = u8(2 + data.length);
+    h[0] = t; h[1] = data.length; h.set(data, 2);
+    return h;
+  }
+  function handleDHCP(udp) {
+    // udp payload = bootp
+    var p = udp;
+    if (p.length < 240) return null;
+    var cookie = (p[236] << 24 | p[237] << 16 | p[238] << 8 | p[239]) >>> 0;
+    if (cookie !== 0x63825363) return null;
+    var msgType = 0, reqIP = null, serverID = null;
+    var i = 240;
+    while (i < p.length && p[i] !== 255) {
+      var t = p[i], l = p[i + 1];
+      if (t === 0) { i++; continue; }
+      if (t === 53) msgType = p[i + 2];
+      if (t === 50) reqIP = [p[i + 2], p[i + 3], p[i + 4], p[i + 5]];
+      if (t === 54) serverID = [p[i + 2], p[i + 3], p[i + 4], p[i + 5]];
+      i += 2 + l;
+    }
+    var chaddr = p.slice(28, 34);
+    var xid = [p[4], p[5], p[6], p[7]];
+    var yiaddr = msgType === 3 && reqIP ? reqIP : CLIENT_IP;
+    var replyType = msgType === 1 ? 2 /* OFFER */ : msgType === 3 ? 5 /* ACK */ : null;
+    if (replyType === null) return null;
+    if (msgType === 3 && serverID && !(serverID[0] === HUB_IP[0] && serverID[1] === HUB_IP[1] && serverID[2] === HUB_IP[2] && serverID[3] === HUB_IP[3])) return null; // 不是发给本服务器
+    bump("dhcp");
+    log("DHCP " + (msgType === 1 ? "DISCOVER" : "REQUEST") + " ← " + macStr(chaddr) + " → " + (replyType === 2 ? "OFFER" : "ACK") + " " + ipStr(yiaddr));
+
+    var b = u8(240);
+    b[0] = 2; // reply
+    b[1] = 1; b[2] = 6; b[3] = 0; // ether, hlen 6
+    b.set(xid, 4);
+    b[8] = 0; b[9] = 0x80; // broadcast flag（客户端没 IP 时需要广播）
+    b.set(yiaddr, 16);       // yiaddr
+    b.set(HUB_IP, 20);       // siaddr
+    b.set(chaddr, 28);
+    b[236] = 0x63; b[237] = 0x82; b[238] = 0x53; b[239] = 0x63;
+    var opts = cat(
+      dhcpOption(53, u8([replyType])),
+      dhcpOption(54, u8(HUB_IP)),                    // server id
+      dhcpOption(51, new Uint8Array([0, 0, 0x0e, 0x10])), // lease 3600s
+      dhcpOption(1, u8([255, 255, 255, 0])),          // mask
+      dhcpOption(3, u8(HUB_IP)),                      // router
+      dhcpOption(6, u8(HUB_IP)),                      // dns
+      dhcpOption(28, u8([192, 168, 77, 255])),        // broadcast
+      dhcpOption(15, new Uint8Array([104, 117, 98])), // domain "hub"
+      u8([255])
+    );
+    return cat(b, opts);
+  }
+
+  // ---------- ICMP ----------
+  function handleICMP(ipp /* 从 IP 头开始的包 */, srcIP, dstIP) {
+    var ihl = (ipp[0] & 0xf) * 4;
+    var icmp = ipp.slice(ihl);
+    if (icmp.length < 8) return null;
+    if (icmp[0] !== 8) return null; // 只回应 echo request
+    bump("ping");
+    log("ICMP echo ← " + ipStr(srcIP) + " (id=" + ((icmp[4] << 8) | icmp[5]) + " seq=" + ((icmp[6] << 8) | icmp[7]) + ") → 回应");
+    var r = icmp.slice();
+    r[0] = 0; r[1] = 0;
+    var c = checksum16(r, 0, r.length);
+    r[2] = c >> 8; r[3] = c & 0xff;
+    var iph = ipHeader(1, HUB_IP, srcIP, r.length);
+    return ethFrame(BC, HUB_MAC, 0x0800, cat(iph, r));
+  }
+
+  // ---------- DNS ----------
+  function handleDNS(udp, srcIP) {
+    var tid = udp.slice(0, 2);
+    var qdcount = (udp[4] << 8) | udp[5];
+    if (qdcount < 1) return null;
+    // 解析 QNAME
+    var i = 12, name = [];
+    while (i < udp.length && udp[i] !== 0) {
+      var l = udp[i]; i++;
+      if (l === 0 || l > 63 || i + l > udp.length) return null;
+      name.push(String.fromCharCode.apply(null, udp.slice(i, i + l)));
+      i += l;
+    }
+    i++; // null
+    var qtype = (udp[i] << 8) | udp[i + 1];
+    if (qtype !== 1) return null; // 只答 A
+    var qtail = udp.slice(12, i + 4);
+    bump("dns");
+    log("DNS A? " + name.join(".") + " ← " + ipStr(srcIP) + " → 192.168.77.1");
+    var rr = cat(
+      u8([0xc0, 0x0c]),        // 指针回 QNAME
+      u8([0, 1, 0, 1]),        // type A class IN
+      new Uint8Array([0, 0, 0, 60]), // ttl 60
+      u8([0, 4]), u8(HUB_IP)   // rdlength 4, rdata
+    );
+    var hdr = u8(12);
+    hdr.set(tid, 0);
+    hdr[2] = 0x80; // response
+    hdr[3] = 0;     // no error
+    hdr[6] = 0; hdr[7] = 1; // ancount 1
+    var payload = cat(hdr, qtail, rr);
+    return payload;
+  }
+
+  // ---------- 主处理 ----------
+  function handleFrame(data) {
+    if (!(data instanceof Uint8Array) && data.buffer instanceof ArrayBuffer) data = new Uint8Array(data);
+    if (data.length < 14) return null;
+    var type = (data[12] << 8) | data[13];
+    var payload = data.slice(14);
+
+    if (type === 0x0806) return handleARP(payload);           // ARP
+    if (type !== 0x0800) return null;                         // 只处理 IPv4
+
+    var ihl = (payload[0] & 0xf) * 4;
+    var proto = payload[9];
+    var srcIP = payload.slice(12, 16);
+    var dstIP = payload.slice(16, 20);
+
+    if (proto === 1) return handleICMP(payload, srcIP, dstIP); // ICMP
+
+    if (proto === 17) {                                        // UDP
+      var uh = ihl;
+      var sport = (payload[uh] << 8) | payload[uh + 1];
+      var dport = (payload[uh + 2] << 8) | payload[uh + 3];
+      var ulen = (payload[uh + 4] << 8) | payload[uh + 5];
+      var u8pl = payload.slice(uh, uh + ulen);
+      var body = u8pl.slice(8);
+
+      if (dport === 67 || dport === 68) {                       // DHCP
+        var bootp = handleDHCP(body);
+        if (!bootp) return null;
+        var uh2 = udpHeader(67, 68, bootp.length);
+        var iph = ipHeader(17, HUB_IP, [255, 255, 255, 255], 8 + bootp.length);
+        return ethFrame(BC, HUB_MAC, 0x0800, cat(iph, uh2, bootp));
+      }
+      if (dport === 53) {                                       // DNS
+        var ans = handleDNS(body, srcIP);
+        if (!ans) return null;
+        var uh3 = udpHeader(53, sport, ans.length);
+        var iph3 = ipHeader(17, HUB_IP, srcIP, 8 + ans.length);
+        // 以太网 dst：guest 的 MAC 未知（没 ARP 表）—— 用广播也能被收下（virtio 不过滤）
+        return ethFrame(BC, HUB_MAC, 0x0800, cat(iph3, uh3, ans));
+      }
+    }
+    return null;
+  }
+
+  // ---------- 启动 ----------
+  var ch = null;
+  try {
+    ch = new BroadcastChannel(CHANNEL);
+    var stEl = document.getElementById("state");
+    stEl.textContent = "监听中（" + CHANNEL + "）";
+    stEl.className = "ok";
+    ch.onmessage = function (ev) {
+      bump("rx");
+      var out = null;
+      try { out = handleFrame(ev.data); } catch (e) { log("处理帧出错: " + e.message, "bad"); }
+      if (out) {
+        ch.postMessage(out);
+        bump("tx");
+      }
+    };
+    ch.onmessageerror = function () { log("消息反序列化失败", "bad"); };
+    log("节点就绪：IP " + ipStr(HUB_IP) + " (" + macStr(HUB_MAC) + ")，等待 linux-in-browser 标签页…", "ok");
+  } catch (e) {
+    var stEl2 = document.getElementById("state");
+    stEl2.textContent = "BroadcastChannel 不可用";
+    stEl2.className = "bad";
+    log("BroadcastChannel 不可用：" + e.message, "bad");
+  }
+})();
+</script>
+</body>
+</html>
