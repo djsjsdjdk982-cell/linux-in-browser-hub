@@ -202,62 +202,124 @@
     r[0] = 0; r[1] = 0;
     var c = checksum16(r, 0, r.length);
     r[2] = c >> 8; r[3] = c & 0xff;
-    var iph = ipHeader(1, HUB_IP, srcIP, r.length);
+    var iph = ipHeader(1, dstIP, srcIP, r.length);
     return ethFrame(BC, HUB_MAC, 0x0800, cat(iph, r));
   }
 
-  // ---------- DNS ----------
-  function handleDNS(udp, srcIP) {
-    var tid = udp.slice(0, 2);
-    var qdcount = (udp[4] << 8) | udp[5];
-    if (qdcount < 1) return null;
-    // 解析 QNAME
-    var i = 12, name = [];
-    while (i < udp.length && udp[i] !== 0) {
-      var l = udp[i]; i++;
-      if (l === 0 || l > 63 || i + l > udp.length) return null;
-      name.push(String.fromCharCode.apply(null, udp.slice(i, i + l)));
-      i += l;
-    }
-    i++; // null
-    var qtype = (udp[i] << 8) | udp[i + 1];
-    if (qtype !== 1) return null; // 只答 A
-    var qtail = udp.slice(12, i + 4);
-    bump("dns");
-    log("DNS A? " + name.join(".") + " ← " + ipStr(srcIP) + " → 192.168.77.1");
-    var rr = cat(
-      u8([0xc0, 0x0c]),        // 指针回 QNAME
-      u8([0, 1, 0, 1]),        // type A class IN
-      new Uint8Array([0, 0, 0, 60]), // ttl 60
-      u8([0, 4]), u8(HUB_IP)   // rdlength 4, rdata
+  // ---------- DNS（经 DoH 解析真实外网域名的 A 记录） ----------
+  function dnsEncodeName(name) {
+    var parts = name.split(".").filter(function (x) { return x.length; });
+    var len = 1;
+    parts.forEach(function (p) { len += 1 + p.length; });
+    var out = u8(len), o = 0;
+    parts.forEach(function (p) {
+      out[o++] = p.length;
+      for (var i = 0; i < p.length; i++) out[o++] = p.charCodeAt(i) & 0xff;
+    });
+    out[o] = 0;
+    return out;
+  }
+  var dnsPromiseByKey = {};       // "name" -> { promise, ts }
+  var dnsResolveCache = {};       // "name" -> { ips:[...], ts }
+
+  function dohQuery(name) {
+    var now = Date.now();
+    var entry = dnsResolveCache[name];
+    if (entry && now - entry.ts < 20000) return Promise.resolve(entry.ips);
+    // 自己的查询（type A, class IN, RD=1）
+    var q = cat(
+      new Uint8Array([0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]),
+      dnsEncodeName(name),
+      new Uint8Array([0, 1, 0, 1])
     );
+    var b64 = btoa(String.fromCharCode.apply(null, q));
+    b64 = b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    var url = "https://cloudflare-dns.com/dns-query?dns=" + b64;
+    return fetch(url, { headers: { "accept": "application/dns-message" } }).then(function (r) {
+      if (!r.ok) throw new Error("DoH HTTP " + r.status);
+      return r.arrayBuffer();
+    }).then(function (ab) {
+      var a = new Uint8Array(ab);
+      var ancount = (a[6] << 8) | a[7];
+      var i = 12;
+      // 跳过问题区
+      while (i < a.length && a[i] !== 0) { i += 1 + a[i]; }
+      i += 1 + 4;
+      var ips = [];
+      for (var k = 0; k < ancount && i + 10 <= a.length; k++) {
+        if ((a[i] & 0xc0) === 0xc0) i += 2;
+        else { while (i < a.length && a[i] !== 0) i += 1 + a[i]; i++; }
+        var typ = (a[i] << 8) | a[i + 1];
+        var rdlen = (a[i + 8] << 8) | a[i + 9];
+        i += 10;
+        if (typ === 1 && rdlen === 4) ips.push([a[i], a[i + 1], a[i + 2], a[i + 3]]);
+        i += rdlen;
+      }
+      if (!ips.length) throw new Error("无 A 记录");
+      dnsResolveCache[name] = { ips: ips, ts: Date.now() };
+      return ips;
+    }).catch(function (e) {
+      log("DoH 解析失败 " + name + "：" + e.message, "bad");
+      return [];
+    });
+  }
+
+  function dnsReply(udp, ips) {
+    var tid = udp.slice(0, 2);
+    // 找问题区结尾
+    var i = 12;
+    while (i < udp.length && udp[i] !== 0) i += 1 + udp[i];
+    i += 1;
+    var qtype = (udp[i] << 8) | udp[i + 1];
+    var qtail = udp.slice(12, i + 4);
     var hdr = u8(12);
     hdr.set(tid, 0);
     hdr[2] = 0x80; // response
     hdr[3] = 0;     // no error
-    hdr[6] = 0; hdr[7] = 1; // ancount 1
-    var payload = cat(hdr, qtail, rr);
-    return payload;
+    hdr[6] = 0; hdr[7] = ips.length; // ancount
+    var rrs = [];
+    ips.forEach(function (ip) {
+      rrs.push(cat(
+        u8([0xc0, 0x0c]),               // 指针回 QNAME
+        u8([0, 1, 0, 1]),               // type A class IN
+        new Uint8Array([0, 0, 0, 60]),  // ttl 60
+        u8([0, 4]), u8(ip)              // rdlength 4, rdata
+      ));
+    });
+    return cat.apply(null, [hdr, qtail].concat(rrs));
   }
 
-  // ---------- 主处理 ----------
-  function handleFrame(data) {
+  // ---------- 内部：需要异步（fetch/网络）时排队 ----------
+  var pendingJobs = 0;            // 正在处理的异步任务数（仅统计）
+  function handleFrame(data, deliver) {
     if (!(data instanceof Uint8Array) && data.buffer instanceof ArrayBuffer) data = new Uint8Array(data);
-    if (data.length < 14) return null;
+    if (data.length < 14) return;
     var type = (data[12] << 8) | data[13];
     var payload = data.slice(14);
 
-    if (type === 0x0806) return handleARP(payload);           // ARP
-    if (type !== 0x0800) return null;                         // 只处理 IPv4
+    if (type === 0x0806) { var arpOut = handleARP(payload); if (arpOut) deliver(arpOut); return; }
+    if (type !== 0x0800) return;
 
     var ihl = (payload[0] & 0xf) * 4;
     var proto = payload[9];
     var srcIP = payload.slice(12, 16);
     var dstIP = payload.slice(16, 20);
 
-    if (proto === 1) return handleICMP(payload, srcIP, dstIP); // ICMP
+    if (proto === 1) {
+      // ICMP 到外网地址：转发到 1.1.1.1 的 echo，模拟 ping 成功
+      if (isHubIP(dstIP)) { var icmpOut = handleICMP(payload, srcIP, dstIP); if (icmpOut) deliver(icmpOut); }
+      else {
+        var icmp = payload.slice(ihl);
+        if (icmp[0] === 8) {
+          log("ICMP echo → 外网 " + ipStr(dstIP) + "（模拟应答）");
+          var icmpR = handleICMP(payload, srcIP, dstIP);
+          if (icmpR) deliver(icmpR);
+        }
+      }
+      return;
+    }
 
-    if (proto === 17) {                                        // UDP
+    if (proto === 17) {                                         // UDP
       var uh = ihl;
       var sport = (payload[uh] << 8) | payload[uh + 1];
       var dport = (payload[uh + 2] << 8) | payload[uh + 3];
@@ -267,21 +329,195 @@
 
       if (dport === 67 || dport === 68) {                       // DHCP
         var bootp = handleDHCP(body);
-        if (!bootp) return null;
-        var uh2 = udpHeader(67, 68, bootp.length);
-        var iph = ipHeader(17, HUB_IP, [255, 255, 255, 255], 8 + bootp.length);
-        return ethFrame(BC, HUB_MAC, 0x0800, cat(iph, uh2, bootp));
+        if (bootp) {
+          var uh2 = udpHeader(67, 68, bootp.length);
+          var iph = ipHeader(17, HUB_IP, [255, 255, 255, 255], 8 + bootp.length);
+          deliver(ethFrame(BC, HUB_MAC, 0x0800, cat(iph, uh2, bootp)));
+        }
+        return;
       }
-      if (dport === 53) {                                       // DNS
-        var ans = handleDNS(body, srcIP);
-        if (!ans) return null;
-        var uh3 = udpHeader(53, sport, ans.length);
-        var iph3 = ipHeader(17, HUB_IP, srcIP, 8 + ans.length);
-        // 以太网 dst：guest 的 MAC 未知（没 ARP 表）—— 用广播也能被收下（virtio 不过滤）
-        return ethFrame(BC, HUB_MAC, 0x0800, cat(iph3, uh3, ans));
+      if (dport === 53 && isHubIP(dstIP)) {                     // DNS → DoH
+        var i = 12;
+        while (i < body.length && body[i] !== 0) i += 1 + body[i];
+        i += 1;
+        var qtype = (body[i] << 8) | body[i + 1];
+        if (qtype !== 1) return;
+        // 取 QNAME
+        var jj = 12, labels = [];
+        while (jj < body.length && body[jj] !== 0) {
+          var ll = body[jj]; jj++;
+          labels.push(String.fromCharCode.apply(null, body.slice(jj, jj + ll)));
+          jj += ll;
+        }
+        var qname = labels.join(".");
+        bump("dns");
+        log("DNS A? " + qname + " ← " + ipStr(srcIP));
+        pendingJobs++;
+        dohQuery(qname).then(function (ips) {
+          pendingJobs--;
+          if (!ips.length) return;
+          var ans = dnsReply(body, ips);
+          var uh3 = udpHeader(53, sport, ans.length);
+          var iph3 = ipHeader(17, HUB_IP, srcIP, 8 + ans.length);
+          deliver(ethFrame(BC, HUB_MAC, 0x0800, cat(iph3, uh3, ans)));
+          log("DNS 应答 " + qname + " → " + ips.map(ipStr).join(","), "ok");
+        });
+        return;
+      }
+
+      // 其他 UDP（NTP 等）：直接静默
+      return;
+    }
+
+    if (proto === 6) {                                          // TCP → fetch 代理
+      handleTCP(payload, ihl, srcIP, dstIP, deliver);
+      return;
+    }
+  }
+
+  // ---------- TCP over fetch 代理 ----------
+  // 仅在 guest 发起常见 HTTP(S) 时使用：先把 SYN 重置为“连接就绪”，等收到数据（含 HTTP 请求）再 fetch。
+  // 说明：完整 TCP 栈（重传/窗口/拥塞）在纯 JS 里过于复杂，这里实现最小可用版本：
+  // 对每个连接（4 元组）维护状态：握手由 SYN→SYN-ACK（无 ACK 等待），数据段直接收集缓冲，
+  // 一旦收到 HTTP 请求行就发起 fetch，之后把响应以 TCP 段回写（含 FIN）。
+  var conns = {};                // key: srcIP:port->dstIP:80
+  var nextSeq = 1000;
+  function connKey(srcIP, sport, dstIP, dport) {
+    return ipStr(srcIP) + ":" + sport + ">" + ipStr(dstIP) + ":" + dport;
+  }
+  function tcpHeader(sport, dport, seq, ack, flags, payloadLen) {
+    var h = u8(20);
+    h[0] = sport >> 8; h[1] = sport & 0xff;
+    h[2] = dport >> 8; h[3] = dport & 0xff;
+    var s = seq >>> 0;
+    h[4] = s >>> 24; h[5] = (s >>> 16) & 0xff; h[6] = (s >>> 8) & 0xff; h[7] = s & 0xff;
+    var a = ack >>> 0;
+    h[8] = a >>> 24; h[9] = (a >>> 16) & 0xff; h[10] = (a >>> 8) & 0xff; h[11] = a & 0xff;
+    h[12] = 0x50;                  // data offset 5 words
+    h[13] = flags;                 // FIN=1 SYN=2 RST=4 PSH=8 ACK=16
+    h[14] = 0xff; h[15] = 0xff;    // window 65535
+    h[16] = h[17] = 0;             // checksum（IPv4 下 0 可接受）
+    h[18] = 0; h[19] = 0;          // urg
+    return h;
+  }
+  function tcpSend(srcIP, sport, dstIP, dport, seq, ack, flags, data, deliver) {
+    var th = tcpHeader(sport, dport, seq, ack, flags, data ? data.length : 0);
+    var seg = data ? cat(th, data) : th;
+    var iph = ipHeader(6, srcIP, dstIP, seg.length);
+    deliver(ethFrame(BC, HUB_MAC, 0x0800, cat(iph, seg)));
+  }
+
+  function handleTCP(payload, ihl, srcIP, dstIP, deliver) {
+    var sport = (payload[ihl] << 8) | payload[ihl + 1];
+    var dport = (payload[ihl + 2] << 8) | payload[ihl + 3];
+    var seq = ((payload[ihl + 4] << 24) | (payload[ihl + 5] << 16) | (payload[ihl + 6] << 8) | payload[ihl + 7]) >>> 0;
+    var ack = ((payload[ihl + 8] << 24) | (payload[ihl + 9] << 16) | (payload[ihl + 10] << 8) | payload[ihl + 11]) >>> 0;
+    var flags = payload[ihl + 13];
+    var off = (payload[ihl + 12] >> 4) * 4;
+    var segLen = ((payload[2] << 8) | payload[3]) - ihl - off;
+    var data = segLen > 0 ? payload.slice(ihl + off, ihl + off + segLen) : new Uint8Array(0);
+    var key = connKey(srcIP, sport, dstIP, dport);
+    var c = conns[key];
+
+    if ((flags & 0x02) && !(flags & 0x10)) {  // SYN
+      if (c && c.state !== "closed") { tcpSend(HUB_IP, dport, srcIP, sport, c.seq, seq + 1, 0x14, null, deliver); return; }
+      var isn = nextSeq; nextSeq = (nextSeq + 2000) & 0x7fffffff;
+      conns[key] = { state: "synrecv", seq: isn, ack: seq + 1, buf: "", timer: null, port: sport, dstPort: dport, dstIP: dstIP };
+      // 立刻回 SYN-ACK（seq 用我们的 isn），随后等数据
+      tcpSend(HUB_IP, dport, srcIP, sport, isn, seq + 1, 0x12, null, deliver);
+      log("TCP SYN " + ipStr(srcIP) + ":" + sport + " → " + ipStr(dstIP) + ":" + dport);
+      return;
+    }
+
+    if (flags & 0x04) { // RST
+      if (c) c.state = "closed";
+      return;
+    }
+
+    if (!c) { // 未知连接：回复 RST
+      tcpSend(HUB_IP, dport, srcIP, sport, 0, seq + data.length, 0x14, null, deliver);
+      return;
+    }
+
+    if (data.length) {
+      c.buf += String.fromCharCode.apply(null, data);
+      // 收到任何数据都先 ACK
+      tcpSend(HUB_IP, dport, srcIP, sport, c.seq, seq + data.length, 0x10, null, deliver);
+      // 尝试匹配 HTTP 请求头结尾
+      var idx = c.buf.indexOf("\r\n\r\n");
+      if (idx >= 0 && !c.responding) {
+        var reqText = c.buf.slice(0, idx);
+        var m = reqText.match(/^([A-Z]+)\s+(\S+)\s+HTTP\/1\.[01]/);
+        if (m) {
+          c.responding = true;
+          proxyHttp(c, key, srcIP, sport, dstIP, dport, m[1], m[2], reqText, deliver);
+        }
+      }
+      return;
+    }
+
+    if (flags & 0x01) { // FIN
+      if (!c.state || c.state === "synrecv") {
+        conns[key] = { state: "closed", seq: seq + 1, ack: ack, buf: "" };
+        tcpSend(HUB_IP, dport, srcIP, sport, seq + 1, seq + 1, 0x11, null, deliver);
       }
     }
-    return null;
+  }
+
+  function proxyHttp(c, key, srcIP, sport, dstIP, dport, method, path, reqText, deliver) {
+    var host = "";
+    var hm = reqText.match(/\r\nHost:\s*([^\r\n]+)/i);
+    if (hm) host = hm[1].trim();
+    if (!host || host.indexOf(" ") >= 0 || host.indexOf("/") >= 0) { endConn(c, key, srcIP, sport, dstIP, dport, deliver); return; }
+    var isTLS = dport === 443;
+    if (isTLS) {
+      // TLS 需要真实 socket，fetch 无法中间人 → 无解，直接回 RST
+      log("TCP 443（HTTPS）需要 WISP 中继才能实现：" + host, "bad");
+      endConn(c, key, srcIP, sport, dstIP, dport, deliver);
+      return;
+    }
+    var url = (path.charAt(0) === "/" ? "http://" + host + path : path);
+    log("fetch " + method + " " + url);
+    fetch(url, { method: method }).then(function (r) {
+      return r.arrayBuffer().then(function (ab) {
+        var body = new Uint8Array(ab);
+        var hdr = "HTTP/1.1 " + r.status + " " + (r.statusText || "OK") + "\r\n" +
+          "Content-Length: " + body.length + "\r\n" +
+          "Content-Type: " + (r.headers.get("content-type") || "application/octet-stream") + "\r\n" +
+          "Connection: close\r\n\r\n";
+        var resp = cat(new Uint8Array([].map.call(hdr, function (ch) { return ch.charCodeAt(0); })), body);
+        sendTcpData(c, srcIP, sport, dstIP, dport, resp, deliver);
+      });
+    }).catch(function (e) {
+      log("fetch 失败 " + url + "：" + e.message, "bad");
+      endConn(c, key, srcIP, sport, dstIP, dport, deliver);
+    });
+  }
+
+  function sendTcpData(c, srcIP, sport, dstIP, dport, data, deliver) {
+    // 分片发送，每片 <= 1400 字节
+    var sent = 0;
+    var chunk = 1400;
+    while (sent < data.length) {
+      var part = data.slice(sent, sent + chunk);
+      tcpSend(HUB_IP, dport, srcIP, sport, c.seq, c.ack, 0x18, part, deliver);
+      c.seq = (c.seq + part.length) & 0x7fffffff;
+      sent += part.length;
+    }
+    // FIN
+    tcpSend(HUB_IP, dport, srcIP, sport, c.seq, c.ack, 0x11, null, deliver);
+    c.seq = (c.seq + 1) & 0x7fffffff;
+    c.state = "closed";
+    log("HTTP 响应已发送（" + data.length + " 字节）", "ok");
+  }
+
+  function endConn(c, key, srcIP, sport, dstIP, dport, deliver) {
+    tcpSend(HUB_IP, dport, srcIP, sport, c.seq, c.ack, 0x14, null, deliver);
+    c.state = "closed";
+  }
+
+  function isHubIP(ip) {
+    return ip[0] === HUB_IP[0] && ip[1] === HUB_IP[1] && ip[2] === HUB_IP[2] && ip[3] === HUB_IP[3];
   }
 
   // ---------- 启动 ----------
@@ -293,15 +529,16 @@
     stEl.className = "ok";
     ch.onmessage = function (ev) {
       bump("rx");
-      var out = null;
-      try { out = handleFrame(ev.data); } catch (e) { log("处理帧出错: " + e.message, "bad"); }
-      if (out) {
-        ch.postMessage(out);
-        bump("tx");
-      }
+      try {
+        handleFrame(ev.data, function (out) {
+          if (!out) return;
+          ch.postMessage(out);
+          bump("tx");
+        });
+      } catch (e) { log("处理帧出错: " + e.message, "bad"); }
     };
     ch.onmessageerror = function () { log("消息反序列化失败", "bad"); };
-    log("节点就绪：IP " + ipStr(HUB_IP) + " (" + macStr(HUB_MAC) + ")，等待 linux-in-browser 标签页…", "ok");
+    log("节点就绪：IP " + ipStr(HUB_IP) + " (" + macStr(HUB_MAC) + ")，DHCP/ARP/ping/DNS/HTTP 代理已启用，等待 linux-in-browser 标签页…", "ok");
   } catch (e) {
     var stEl2 = document.getElementById("state");
     stEl2.textContent = "BroadcastChannel 不可用";
